@@ -35,7 +35,7 @@ aside{width:340px;overflow-y:auto;padding:14px;border-left:1px solid var(--line)
 aside h2{font-size:13px;color:var(--sub);font-weight:600}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .row>.grow{flex:1}
-#pal{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+#pal{display:grid;grid-template-columns:repeat(8,1fr);gap:6px}
 .sw{aspect-ratio:1;min-height:0;padding:0;border-radius:50%;border:1px solid var(--line)}
 .sw.on{outline:3px solid var(--accent);outline-offset:2px}
 input[type=color]{width:56px;height:44px;border:0;background:none}
@@ -71,62 +71,94 @@ input[type=number]{width:84px}
 <script>
 const $=id=>document.getElementById(id);
 const CH='0123456789abcdefghijklmnopqrstuvwxyz';
+const MAXC=65,MAXN=50e6,MAXS=16000,SYNC=100000,LIM=1000; /* 地色+64色、最大画素、1辺、同期できる大きさ */
 const KEY='masume.v1';
 const h=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids.filter(k=>k!=null));return e};
 const btn=(label,fn,cls='')=>h('button',{textContent:label,onclick:fn,className:cls});
 
 /* ---------- data ---------- */
-let projects={},P=null,mode='edit',tool='pen',color=1,fingerPan=false,undo=[],redo=[],tundo=[],timer=null;
+let projects={},P=null,mode='edit',tool='pen',color=1,fingerPan=false,lock=true,undo=[],redo=[],tundo=[],timer=null;
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
-function newProject(name,w,hh){return{id:uid(),name,w,h:hh,pal:['#f6f1e7','#1f6f63','#d1495b','#edae49','#30638e','#3b3b3b'],cells:Array(w*hh).fill(0),kind:'flat',pos:0,done:Array(w*hh).fill(0),sec:0,updatedAt:0}}
+function newProject(name,w,hh){return{id:uid(),name,w,h:hh,pal:['#f6f1e7','#1f6f63','#d1495b','#edae49','#30638e','#3b3b3b'],cells:new Uint8Array(w*hh),kind:'flat',pos:0,done:null,sec:0,updatedAt:0}}
 function sample(){const art=['................','...22....22.....','..2222..2222....','.22222222222....','.22222222222....','.22222222222....','..222222222.....','...2222222......','....22222.......','.....222........','......2.........','................'];const p=newProject('サンプル：ハート',16,12);art.forEach((r,y)=>[...r].forEach((c,x)=>{if(c==='2')p.cells[y*16+x]=2}));p.sample=true;return p}
-const rle=a=>{let s=[],n=1;for(let i=1;i<=a.length;i++){if(a[i]===a[i-1]){n++;continue}s.push(CH[a[i-1]]+(n>1?n:''));n=1}return s.join(',')};
-const unrle=(s,len)=>{const a=[];String(s).split(',').forEach(t=>{const v=CH.indexOf(t[0]),n=+t.slice(1)||1;for(let i=0;i<n&&a.length<len;i++)a.push(Math.max(0,v))});while(a.length<len)a.push(0);return a};
-const pack=p=>({...p,cells:rle(p.cells),done:rle(p.done)});
-function unpack(o){if(!o||typeof o!=='object')return null;const w=Math.min(200,Math.max(1,o.w|0)),hh=Math.min(200,Math.max(1,o.h|0));
-  const pal=(Array.isArray(o.pal)?o.pal:[]).slice(0,32).map(c=>/^#[0-9a-f]{6}$/i.test(c)?c:'#888888');if(pal.length<2)return null;
-  return{id:String(o.id).replace(/[^a-z0-9]/gi,'')||uid(),name:String(o.name||'無題').slice(0,60),w,h:hh,pal,cells:unrle(o.cells,w*hh).map(v=>v<pal.length?v:0),done:unrle(o.done,w*hh),kind:['flat','round','cross'].includes(o.kind)?o.kind:'flat',pos:Math.min(w*hh,Math.max(0,o.pos|0)),sec:o.sec|0,updatedAt:+o.updatedAt||0,synced:!!o.synced,sample:!!o.sample}}
+const b64=a=>{let s='';for(let i=0;i<a.length;i+=32766)s+=btoa(String.fromCharCode.apply(null,a.subarray(i,i+32766)));return s};
+const enc=a=>{if(!a)return'';if(a.length>SYNC)return'b:'+b64(a);const s=[];let n=1;for(let i=1;i<=a.length;i++){if(a[i]===a[i-1]){n++;continue}s.push(a[i-1]+'.'+n);n=1}return'r:'+s.join(',')};
+function dec(s,len){const a=new Uint8Array(len);s=String(s||'');let k=0;
+  if(s.startsWith('b:')){const t=atob(s.slice(2));for(let i=0;i<len&&i<t.length;i++)a[i]=t.charCodeAt(i)}
+  else if(s.startsWith('r:'))for(const t of s.slice(2).split(',')){const[v,n]=t.split('.');a.fill(+v,k,Math.min(len,k+=+n||1))}
+  else if(s)for(const t of s.split(',')){const v=CH.indexOf(t[0]),n=+t.slice(1)||1;a.fill(Math.max(0,v),k,Math.min(len,k+=n))} /* 旧形式 */
+  return a}
+const pack=p=>({...p,cells:enc(p.cells),done:enc(p.done)});
+function unpack(o){if(!o||typeof o!=='object')return null;const w=Math.min(MAXS,Math.max(1,o.w|0)),hh=Math.min(MAXS,Math.max(1,o.h|0));if(w*hh>MAXN)return null;
+  const pal=(Array.isArray(o.pal)?o.pal:[]).slice(0,MAXC).map(c=>/^#[0-9a-f]{6}$/i.test(c)?c:'#888888');if(pal.length<2)return null;
+  const bytes=v=>v instanceof Uint8Array&&v.length===w*hh?v:dec(v,w*hh);
+  const cells=bytes(o.cells);for(let i=0;i<cells.length;i++)if(cells[i]>=pal.length)cells[i]=0;
+  return{id:String(o.id).replace(/[^a-z0-9]/gi,'')||uid(),name:String(o.name||'無題').slice(0,60),w,h:hh,pal,cells,done:o.done&&o.done.length?bytes(o.done):null,kind:['flat','round','cross'].includes(o.kind)?o.kind:'flat',pos:Math.min(w*hh,Math.max(0,o.pos|0)),sec:o.sec|0,updatedAt:+o.updatedAt||0,synced:!!o.synced,sample:!!o.sample,src:typeof o.src==='string'&&o.src.startsWith('data:image/')?o.src:null}}
 
 /* ---------- storage ---------- */
-let col=null,dirty=new Set(),saveT=null,busy=false,cloud='端末';
-function saveLocal(){try{localStorage.setItem(KEY,JSON.stringify({cur:P&&P.id,mode,fingerPan,list:Object.values(projects).map(pack)}));return true}catch(e){return false}}
+let col=null,dirty=new Set(),saveT=null,busy=false,idb=null,localT=null;
+const big=p=>p.w*p.h>SYNC, written=new Map(); /* 図案本体は変わった時だけ書く */
+const req=r=>new Promise((ok,ng)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>ng(r.error)});
+async function openDB(){try{const r=indexedDB.open('masume',1);r.onupgradeneeded=()=>{r.result.createObjectStore('meta');r.result.createObjectStore('data')};idb=await req(r)}catch(e){idb=null}}
+function prefs(){try{localStorage.setItem(KEY+'.ui',JSON.stringify({cur:P&&P.id,mode,fingerPan}))}catch(e){}}
+function writeLocal(){clearTimeout(localT);localT=null;prefs();if(!idb){setStatus('⚠ 保存できません。バックアップしてください');return Promise.resolve(false)}
+  return new Promise(ok=>{try{const t=idb.transaction(['meta','data'],'readwrite'),m=t.objectStore('meta'),d=t.objectStore('data'),did=[];
+    for(const p of Object.values(projects)){const{cells,done,src,...meta}=p;m.put(meta,p.id);const w=written.get(p.id)||{};if(w.cells!==p.rev||w.arr!==cells){d.put(cells,p.id+'/c')}if(done&&(w.done!==p.drev||w.darr!==done))d.put(done,p.id+'/d');if(!done)d.delete(p.id+'/d');if(!src)d.delete(p.id+'/s');else if(w.src!==src)d.put(src,p.id+'/s');did.push([p.id,{cells:p.rev,arr:cells,done:p.drev,darr:done,src}])}
+    t.oncomplete=()=>{did.forEach(([k,v])=>written.set(k,v));ok(true)};t.onabort=t.onerror=()=>{setStatus('⚠ 端末の容量が足りず保存できません');ok(false)}}catch(e){setStatus('⚠ 保存できません。バックアップしてください');ok(false)}})}
+function saveLocal(){prefs();clearTimeout(localT);localT=setTimeout(writeLocal,400)}
+function removeLocal(id){written.delete(id);if(!idb)return;try{const t=idb.transaction(['meta','data'],'readwrite');t.objectStore('meta').delete(id);t.objectStore('data').delete(id+'/c');t.objectStore('data').delete(id+'/d');t.objectStore('data').delete(id+'/s')}catch(e){}}
+async function loadLocal(){await openDB();if(idb){const t=idb.transaction(['meta','data']),m=t.objectStore('meta'),d=t.objectStore('data');
+    for(const meta of await req(m.getAll())){const t2=idb.transaction('data').objectStore('data'),c=t2.get(meta.id+'/c'),dn=t2.get(meta.id+'/d'),sr=t2.get(meta.id+'/s');const[cells,done,src]=await Promise.all([req(c),req(dn),req(sr)]);const p=unpack({...meta,cells,done,src});if(p)projects[p.id]=p}}
+  let ui={};try{ui=JSON.parse(localStorage.getItem(KEY+'.ui'))||{}}catch(e){}
+  if(!Object.keys(projects).length){try{const old=JSON.parse(localStorage.getItem(KEY));if(old){old.list.map(unpack).filter(Boolean).forEach(p=>projects[p.id]=p);ui=old}}catch(e){}}
+  return ui}
 function setStatus(t){$('status').textContent=t}
-function touch(){P.updatedAt=Date.now();delete P.sample;dirty.add(P.id);const ok=saveLocal();setStatus(col?'保存中…':ok?'この端末に保存':'⚠ 保存できません。バックアップしてください');clearTimeout(saveT);saveT=setTimeout(flush,1200)}
-async function flush(){if(!col||busy)return;busy=true;try{for(const id of[...dirty]){dirty.delete(id);const p=projects[id];if(!p||p.sample)continue;try{const d=pack(p);d.synced=true;await col.doc(id).set(d);p.synced=true}catch(e){dirty.add(id);setStatus('⚠ 同期に失敗（端末には保存）');return}}saveLocal();setStatus('同期済み')}finally{busy=false;if(dirty.size){clearTimeout(saveT);saveT=setTimeout(flush,5000)}}}
+const where=()=>!col?'この端末に保存':P&&big(P)?'この端末のみ（大きな作品）':'同期済み';
+function touch(){P.updatedAt=Date.now();delete P.sample;dirty.add(P.id);setStatus(col&&!big(P)?'保存中…':where());saveLocal();clearTimeout(saveT);saveT=setTimeout(flush,1200)}
+async function flush(){if(!col||busy)return;busy=true;try{for(const id of[...dirty]){dirty.delete(id);const p=projects[id];if(!p||p.sample)continue;try{
+  if(big(p)){if(p.synced){p.synced=false;await col.doc(id).delete();saveLocal()}continue}
+  const{rev,drev,src,...d}=pack(p);d.synced=true;await col.doc(id).set(d);p.synced=true}catch(e){dirty.add(id);setStatus('⚠ 同期に失敗（端末には保存）');return}}saveLocal();setStatus(where())}finally{busy=false;if(dirty.size){clearTimeout(saveT);saveT=setTimeout(flush,5000)}}}
 async function connect(){
   try{if(!window.claude)return;const [db,user]=await Promise.all([claude.use('db'),claude.use('user')]);if(!db||!user)return;
   col=db.collection('data/users/'+await user.id()+'/projects');
   col.onSnapshot(s=>{if(s.metadata&&s.metadata.fromCache)return;const seen=new Set();let changed=false;
-    s.docs.forEach(d=>{const p=unpack(d.data());if(!p)return;p.synced=true;seen.add(p.id);const mine=projects[p.id];if(!mine||p.updatedAt>mine.updatedAt){projects[p.id]=p;if(P&&P.id===p.id){P=p;undo=[];redo=[];tundo=[]}changed=true}});
-    Object.values(projects).forEach(p=>{if(seen.has(p.id))return;if(p.synced){delete projects[p.id];changed=true}else if(!p.sample){dirty.add(p.id)}});
+    s.docs.forEach(d=>{const p=unpack(d.data());if(!p)return;p.synced=true;seen.add(p.id);const mine=projects[p.id];if(mine&&big(mine))return;if(!mine||p.updatedAt>mine.updatedAt){if(mine&&mine.w===p.w&&mine.h===p.h)p.src=mine.src;projects[p.id]=p;if(P&&P.id===p.id){P=p;undo=[];redo=[];tundo=[]}changed=true}});
+    Object.values(projects).forEach(p=>{if(seen.has(p.id))return;if(p.synced&&!big(p)){delete projects[p.id];removeLocal(p.id);changed=true}else if(!p.sample){dirty.add(p.id)}});
     const real=Object.values(projects).filter(p=>!p.sample);
-    if(P&&P.sample&&real.length){delete projects[P.id];P=null;changed=true}
+    if(P&&P.sample&&real.length){delete projects[P.id];removeLocal(P.id);P=null;changed=true}
     if(!P||!projects[P.id]){P=Object.values(projects).sort((a,b)=>b.updatedAt-a.updatedAt)[0]||sample();projects[P.id]=P;changed=true}
-    if(changed){saveLocal();render();fit()}setStatus(dirty.size?'保存中…':'同期済み');flush()},()=>setStatus('⚠ 同期できません（端末に保存）'))}catch(e){col=null}}
+    if(changed){saveLocal();render();fit()}setStatus(dirty.size?'保存中…':where());flush()},()=>setStatus('⚠ 同期できません（端末に保存）'))}catch(e){col=null}}
 
 /* ---------- canvas ---------- */
 const cv=$('cv'),cx=cv.getContext('2d');let view={s:30,x:40,y:40},W=0,H=0;
+const off=document.createElement('canvas'),ox_=off.getContext('2d');let queued=false,stats=null;
+const redraw=()=>{if(!queued){queued=true;requestAnimationFrame(()=>{queued=false;draw()})}};
 function resize(){const r=$('stage').getBoundingClientRect(),d=devicePixelRatio||1,turned=W&&Math.abs(r.width-W)>40;W=r.width;H=r.height;cv.width=W*d;cv.height=H*d;cx.setTransform(d,0,0,d,0,0);turned?fit():draw()}
-function fit(){if(!P)return;view.s=Math.max(3,Math.min((W-70)/P.w,(H-60)/P.h,60));view.x=(W-P.w*view.s)/2;view.y=(H-P.h*view.s)/2;draw()}
+function fit(){if(!P)return;view.s=Math.max(.01,Math.min((W-70)/P.w,(H-60)/P.h,60));view.x=(W-P.w*view.s)/2;view.y=(H-P.h*view.s)/2;draw()}
 /* stitch order: flat/round start at the bottom row; flat alternates direction */
 const rowY=r=>P.h-1-r, ltr=r=>P.kind==='flat'&&r%2===1;
 const cellAt=n=>{const r=Math.floor(n/P.w),i=n%P.w;return{x:ltr(r)?i:P.w-1-i,y:rowY(r)}};
+const abgr=(c,k)=>{const n=parseInt(c.slice(1),16),m=(v,b)=>Math.round(v*(1-k)+b*k);return(255<<24|m(n&255,28)<<16|m(n>>8&255,30)<<8|m(n>>16,20))>>>0};
+function isDone(x,y){if(P.kind==='cross')return!!(P.done&&P.done[y*P.w+x]);const r=P.h-1-y;return r*P.w+(ltr(r)?x:P.w-1-x)<P.pos}
 function draw(){if(!P)return;const{s,x:ox,y:oy}=view;cx.clearRect(0,0,W,H);
   const x0=Math.max(0,Math.floor(-ox/s)),x1=Math.min(P.w,Math.ceil((W-ox)/s)),y0=Math.max(0,Math.floor(-oy/s)),y1=Math.min(P.h,Math.ceil((H-oy)/s));
-  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){const i=y*P.w+x;cx.fillStyle=P.pal[P.cells[i]];cx.fillRect(ox+x*s,oy+y*s,s+.5,s+.5)}
-  if(mode==='track'){for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){let done=false;
-      if(P.kind==='cross')done=!!P.done[y*P.w+x];else{const r=P.h-1-y,i=ltr(r)?x:P.w-1-x;done=r*P.w+i<P.pos}
-      if(done){cx.fillStyle='rgba(20,30,28,.55)';cx.fillRect(ox+x*s,oy+y*s,s+.5,s+.5);if(s>10){cx.strokeStyle='#fff';cx.lineWidth=1.5;cx.beginPath();cx.moveTo(ox+x*s+s*.25,oy+y*s+s*.52);cx.lineTo(ox+x*s+s*.43,oy+y*s+s*.7);cx.lineTo(ox+x*s+s*.76,oy+y*s+s*.3);cx.stroke()}}}}
+  if(x1<=x0||y1<=y0)return;
+  const rw=x1-x0,rh=y1-y0,sampled=rw*rh>1.5e6,tw=sampled?Math.max(1,Math.ceil(rw*s)):rw,th=sampled?Math.max(1,Math.ceil(rh*s)):rh;
+  off.width=tw;off.height=th;const im=ox_.createImageData(tw,th),px=new Uint32Array(im.data.buffer),lut=P.pal.map(c=>abgr(c,0)),dim=P.pal.map(c=>abgr(c,.55)),track=mode==='track';
+  for(let j=0;j<th;j++){const y=y0+(sampled?Math.min(rh-1,(j*rh/th)|0):j),row=y*P.w;for(let i=0;i<tw;i++){const x=x0+(sampled?Math.min(rw-1,(i*rw/tw)|0):i),v=P.cells[row+x];px[j*tw+i]=track&&isDone(x,y)?dim[v]:lut[v]}}
+  ox_.putImageData(im,0,0);cx.imageSmoothingEnabled=s<1;cx.drawImage(off,ox+x0*s,oy+y0*s,rw*s,rh*s);
+  if(track&&s>10){cx.strokeStyle='#fff';cx.lineWidth=1.5;cx.beginPath();for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++)if(isDone(x,y)){cx.moveTo(ox+x*s+s*.25,oy+y*s+s*.52);cx.lineTo(ox+x*s+s*.43,oy+y*s+s*.7);cx.lineTo(ox+x*s+s*.76,oy+y*s+s*.3)}cx.stroke()}
   if(s>5)for(const step of[1,10]){cx.beginPath();cx.strokeStyle=step===1?'rgba(80,80,80,.28)':'rgba(40,40,40,.75)';cx.lineWidth=1;
-    for(let i=0;i<=P.w;i+=step){const X=ox+i*s;cx.moveTo(X,oy);cx.lineTo(X,oy+P.h*s)}
-    for(let j=P.h;j>=0;j-=step){const Y=oy+j*s;cx.moveTo(ox,Y);cx.lineTo(ox+P.w*s,Y)}cx.stroke()}
+    for(let i=Math.floor(x0/step)*step;i<=x1;i+=step){const X=ox+i*s;cx.moveTo(X,oy+y0*s);cx.lineTo(X,oy+y1*s)}
+    for(let j=P.h-Math.floor((P.h-y1)/step)*step;j>=y0;j-=step){const Y=oy+j*s;cx.moveTo(ox+x0*s,Y);cx.lineTo(ox+x1*s,Y)}cx.stroke()}
   cx.fillStyle=getComputedStyle(document.body).color;cx.font='12px sans-serif';cx.textAlign='center';cx.textBaseline='middle';
-  const every=s>=18?1:s>=8?5:10;
-  for(let r=1;r<=P.h;r++)if(r%every===0||r===1)cx.fillText(r,ox-14,oy+(P.h-r+.5)*s);
-  for(let c=1;c<=P.w;c++)if(c%every===0||c===1)cx.fillText(c,ox+(P.w-c+.5)*s,oy+P.h*s+12);
-  if(mode==='track'&&P.kind!=='cross'&&P.pos<P.w*P.h){const c=cellAt(P.pos),r=Math.floor(P.pos/P.w);
-    cx.strokeStyle='#ff7a00';cx.lineWidth=3;cx.strokeRect(ox,oy+rowY(r)*s,P.w*s,s);
-    cx.lineWidth=5;cx.strokeStyle='#fff';cx.strokeRect(ox+c.x*s,oy+c.y*s,s,s);cx.lineWidth=2.5;cx.strokeStyle='#e8004c';cx.strokeRect(ox+c.x*s,oy+c.y*s,s,s)}}
+  const every=gap=>[1,5,10,20,50,100,200,500,1000,2000,5000].find(n=>n*s>=gap)||10000;
+  const er=every(18),ec=every(34);
+  for(let r=er;r<=P.h;r+=er)cx.fillText(r,ox-18,oy+(P.h-r+.5)*s);
+  for(let c=ec;c<=P.w;c+=ec)cx.fillText(c,ox+(P.w-c+.5)*s,oy+P.h*s+12);
+  if(track&&P.kind!=='cross'&&P.pos<P.w*P.h){const c=cellAt(P.pos),r=Math.floor(P.pos/P.w),m=Math.max(s,6);
+    cx.strokeStyle='#ff7a00';cx.lineWidth=3;cx.strokeRect(ox,oy+rowY(r)*s,P.w*s,m);
+    cx.lineWidth=5;cx.strokeStyle='#fff';cx.strokeRect(ox+c.x*s,oy+c.y*s,m,m);cx.lineWidth=2.5;cx.strokeStyle='#e8004c';cx.strokeRect(ox+c.x*s,oy+c.y*s,m,m)}}
 
 /* ---------- pointer ---------- */
 const pts=new Map();let stroke=null,pinch=null,gesture=false;
@@ -135,15 +167,15 @@ const hit=p=>{const x=Math.floor((p.x-view.x)/view.s),y=Math.floor((p.y-view.y)/
 cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);const p=pos(e);pts.set(e.pointerId,p);
   if(pts.size===2){cancelStroke();gesture=true;pinch=null;return}if(pts.size>2)return;gesture=false;
   const pan=tool==='hand'||(fingerPan&&e.pointerType==='touch')||(mode==='track'&&P.kind!=='cross');
-  stroke={id:e.pointerId,pan,start:p,last:p,moved:false,before:null};
+  stroke={id:e.pointerId,pan,start:p,last:p,moved:false,before:null,pid:P.id};
   if(!pan&&!(mode==='edit'&&(tool==='fill'||tool==='pick')))paint(p)});
 cv.addEventListener('pointermove',e=>{if(!pts.has(e.pointerId))return;const p=pos(e);pts.set(e.pointerId,p);
   if(pts.size>=2){const[a,b]=[...pts.values()],m={x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.hypot(a.x-b.x,a.y-b.y)||1};
-    if(pinch){zoom(m.d/pinch.d,pinch);view.x+=m.x-pinch.x;view.y+=m.y-pinch.y;draw()}pinch=m;return}
+    if(pinch){zoom(m.d/pinch.d,pinch);view.x+=m.x-pinch.x;view.y+=m.y-pinch.y;redraw()}pinch=m;return}
   if(!stroke||gesture||stroke.id!==e.pointerId)return;
   if(Math.hypot(p.x-stroke.start.x,p.y-stroke.start.y)>8)stroke.moved=true;
-  if(stroke.pan){view.x+=p.x-stroke.last.x;view.y+=p.y-stroke.last.y;draw()}
-  else if(tool!=='fill'&&tool!=='pick'){const n=Math.ceil(Math.hypot(p.x-stroke.last.x,p.y-stroke.last.y)/(view.s/3))||1;for(let k=1;k<=n;k++)paint({x:stroke.last.x+(p.x-stroke.last.x)*k/n,y:stroke.last.y+(p.y-stroke.last.y)*k/n})}
+  if(stroke.pan){view.x+=p.x-stroke.last.x;view.y+=p.y-stroke.last.y;redraw()}
+  else if(tool!=='fill'&&tool!=='pick'){const n=Math.min(2000,Math.ceil(Math.hypot(p.x-stroke.last.x,p.y-stroke.last.y)/(Math.max(view.s,1)/3))||1);for(let k=1;k<=n;k++)paint({x:stroke.last.x+(p.x-stroke.last.x)*k/n,y:stroke.last.y+(p.y-stroke.last.y)*k/n})}
   stroke.last=p});
 function up(e){if(!pts.delete(e.pointerId))return;pinch=null;if(!stroke||stroke.id!==e.pointerId||gesture)return;const s=stroke;stroke=null;
   if(e.type==='pointercancel'){stroke=s;cancelStroke();return}
@@ -151,19 +183,23 @@ function up(e){if(!pts.delete(e.pointerId))return;pinch=null;if(!stroke||stroke.
   if(mode==='edit'&&!s.pan&&c&&tool==='pick'){color=P.cells[c.i];tool='pen';render();return}
   if(mode==='edit'&&!s.pan&&c&&tool==='fill')fill(c);
   if(mode==='track'&&P.kind!=='cross'&&!s.moved&&c){const r=P.h-1-c.y,i=ltr(r)?c.x:P.w-1-c.x;setPos(r*P.w+i);return}
-  if(s.before){if(mode==='edit'){undo.push(s.before);if(undo.length>60)undo.shift();redo=[]}else tundo.push(s.before);touch();side()}}
+  if(s.before){if(mode==='edit'){pushUndo(s.before);redo=[];P.rev=uid()}else{tundo.push(s.before);P.drev=uid()}stats=null;touch();side()}}
 cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
-function cancelStroke(){if(stroke&&stroke.before){if(mode==='edit')P.cells=stroke.before;else P.done=stroke.before.done;draw()}stroke=null}
+const restore=d=>{const a=d.on==='done'?P.done:P.cells;if(d.pal){P.pal=d.pal.slice();color=1}if(d.full){a.set(d.full)}else for(const[i,v]of d.map)a[i]=v};
+function pushUndo(d,list=undo){list.push(d);let bytes=0;for(let k=list.length-1;k>=0;k--){bytes+=list[k].full?list[k].full.length:list[k].map.size*40;if(list.length>60||bytes>160e6){list.splice(0,Math.max(1,k));break}}}
+function cancelStroke(){if(stroke&&stroke.before){restore(stroke.before);stats=null;redraw()}stroke=null}
 function paint(p){const c=hit(p);if(!c)return;
-  if(mode==='edit'){const v=tool==='erase'?0:color;if(P.cells[c.i]===v)return;stroke.before||=P.cells.slice();P.cells[c.i]=v;P.done[c.i]=0}
-  else{if(!P.cells[c.i])return;const first=stroke.before===null;if(first)stroke.val=P.done[c.i]?0:1;if(P.done[c.i]===stroke.val)return;stroke.before||={done:P.done.slice(),pos:P.pos};P.done[c.i]=stroke.val}
-  draw()}
-function fill(c){const from=P.cells[c.i];if(from===color)return;stroke=null;undo.push(P.cells.slice());redo=[];const q=[c.i];while(q.length){const i=q.pop();if(P.cells[i]!==from)continue;P.cells[i]=color;P.done[i]=0;const x=i%P.w;if(x>0)q.push(i-1);if(x<P.w-1)q.push(i+1);if(i>=P.w)q.push(i-P.w);if(i+P.w<P.cells.length)q.push(i+P.w)}touch();draw();side()}
-function zoom(f,at={x:W/2,y:H/2}){const s=Math.max(3,Math.min(90,view.s*f)),k=s/view.s;view.x=at.x-(at.x-view.x)*k;view.y=at.y-(at.y-view.y)*k;view.s=s;draw()}
+  if(mode==='edit'){const v=tool==='erase'?0:color;if(P.cells[c.i]===v)return;stroke.before||={on:'cells',map:new Map()};if(!stroke.before.map.has(c.i))stroke.before.map.set(c.i,P.cells[c.i]);P.cells[c.i]=v;if(P.done)P.done[c.i]=0}
+  else{if(!P.cells[c.i])return;P.done||=new Uint8Array(P.w*P.h);if(stroke.val===undefined)stroke.val=P.done[c.i]?0:1;if(P.done[c.i]===stroke.val)return;stroke.before||={on:'done',map:new Map()};if(!stroke.before.map.has(c.i))stroke.before.map.set(c.i,P.done[c.i]);P.done[c.i]=stroke.val}
+  redraw()}
+function fill(c){const from=P.cells[c.i];if(from===color)return;stroke=null;pushUndo({on:'cells',full:P.cells.slice()});redo=[];const w=P.w,a=P.cells,n=a.length,q=new Int32Array(n);let top=0;
+  const add=i=>{if(a[i]===from){a[i]=color;if(P.done)P.done[i]=0;q[top++]=i}};add(c.i);
+  while(top){const i=q[--top],x=i%w;if(x>0)add(i-1);if(x<w-1)add(i+1);if(i>=w)add(i-w);if(i+w<n)add(i+w)}P.rev=uid();stats=null;touch();draw();side()}
+function zoom(f,at={x:W/2,y:H/2}){const s=Math.max(.01,Math.min(90,view.s*f)),k=s/view.s;view.x=at.x-(at.x-view.x)*k;view.y=at.y-(at.y-view.y)*k;view.s=s;redraw()}
 cv.addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY<0?1.1:1/1.1,pos(e))},{passive:false});
 
 /* ---------- tracking ---------- */
-function setPos(n){n=Math.max(0,Math.min(P.w*P.h,n));if(n===P.pos)return;tundo.push({pos:P.pos,done:P.done});if(tundo.length>200)tundo.shift();P.pos=n;touch();draw();side();follow()}
+function setPos(n){n=Math.max(0,Math.min(P.w*P.h,n));if(n===P.pos)return;tundo.push({pos:P.pos});if(tundo.length>200)tundo.shift();P.pos=n;touch();draw();side();follow()}
 function follow(){if(P.kind==='cross'||P.pos>=P.w*P.h)return;const c=cellAt(P.pos),X=view.x+(c.x+.5)*view.s,Y=view.y+(c.y+.5)*view.s;if(X<30||X>W-30)view.x+=W/2-X;if(Y<30||Y>H-30)view.y+=H/2-Y;draw()}
 function runs(){const r=Math.floor(P.pos/P.w),out=[];for(let i=0;i<P.w;i++){const x=ltr(r)?i:P.w-1-i,c=P.cells[rowY(r)*P.w+x],last=out[out.length-1];if(last&&last.c===c)last.n++;else out.push({c,n:1,from:i})}return out}
 function toggleTimer(){if(timer){clearInterval(timer.h);timer=null;touch()}else{let last=Date.now();const p=P.id;timer={h:setInterval(()=>{const n=Math.round((Date.now()-last)/1000);if(n<1||!projects[p])return;last+=n*1000;projects[p].sec+=n;if($('clock'))$('clock').textContent=clock();if(projects[p].sec%30<n&&P.id===p)touch()},1000)}}side()}
@@ -177,76 +213,116 @@ function rail(){const r=$('rail');r.replaceChildren();const t=(k,l)=>r.append(bt
   if(mode==='edit'||P.kind==='cross'){t('hand','移動');r.append(btn('指で移動',()=>{fingerPan=!fingerPan;saveLocal();rail()},fingerPan?'on':''))}
   r.append(btn('拡大',()=>zoom(1.25)),btn('縮小',()=>zoom(.8)),btn('全体表示',fit));
   if(mode==='edit')r.append(btn('元に戻す',()=>hist(undo,redo)),btn('やり直し',()=>hist(redo,undo)))}
-function hist(a,b){const s=a.pop();if(!s)return;b.push(P.cells.slice());P.cells=s;touch();draw();side()}
+function hist(a,b){const d=a.pop();if(!d)return;let back;if(d.full)back={on:'cells',full:P.cells.slice(),pal:d.pal&&P.pal.slice()};else{back={on:'cells',map:new Map()};for(const i of d.map.keys())back.map.set(i,P.cells[i])}b.push(back);restore(d);P.rev=uid();stats=null;touch();rail();draw();side()}
+function getStats(){if(stats&&stats.p===P&&stats.n===P.pal.length)return stats;const count=Array(P.pal.length).fill(0);let done=0;for(let i=0;i<P.cells.length;i++){const v=P.cells[i];count[v]++;if(v&&P.done&&P.done[i])done++}return stats={p:P,n:P.pal.length,count,done,total:P.cells.length-count[0]}}
 function side(){const a=$('side'),top=a.scrollTop;a.replaceChildren();mode==='edit'?editSide(a):trackSide(a);a.scrollTop=top}
 function editSide(a){
   const pal=h('div',{id:'pal'});P.pal.forEach((c,i)=>{const b=btn('',()=>{color=i;if(tool==='erase'||tool==='pick'||tool==='hand')tool='pen';rail();side()},'sw'+(color===i?' on':''));b.style.background=c;b.ariaLabel=i?'色'+i:'地色';pal.append(b)});
   if(color>=P.pal.length)color=1;
   const pick=h('input',{type:'color',value:P.pal[color],onchange:e=>{P.pal[color]=e.target.value;touch();draw();side()}});
-  a.append(h('h2',{textContent:'色（左上は地色・空白）'}),pal,h('div',{className:'row'},pick,h('span',{textContent:'選択中の色を変更',className:'grow'}),btn('色を追加',()=>{if(P.pal.length>=32)return;P.pal.push('#888888');color=P.pal.length-1;touch();side()})));
-  const w=h('input',{type:'number',min:1,max:200,value:P.w,id:'gw',inputMode:'numeric'}),hh=h('input',{type:'number',min:1,max:200,value:P.h,id:'gh',inputMode:'numeric'});
-  a.append(h('h2',{textContent:'大きさ（目 × 段、最大200）'}),h('div',{className:'row'},w,'×',hh,btn('変更',()=>resizeGrid(+w.value,+hh.value))));
+  a.append(h('h2',{textContent:'色（左上は地色・空白）'}),pal,h('div',{className:'row'},pick,h('span',{textContent:'選択中の色を変更',className:'grow'}),btn('色を追加',()=>{if(P.pal.length>=MAXC)return ask('色は地色のほかに64色までです。');P.pal.push('#888888');color=P.pal.length-1;touch();side()})));
+  const used=getStats().count.filter((n,i)=>i&&n).length,nk=h('input',{type:'number',id:'nk',min:2,max:64,value:Math.max(2,used),inputMode:'numeric'});
+  a.append(h('h2',{textContent:`色の数を変える（いま${used}色）`}),h('div',{className:'row'},nk,'色',btn('変更',()=>recolor(nk.value|0))),h('p',{textContent:P.src?'元の写真から作り直します。':'写真がないため、減らすことだけできます（似た色をまとめます）。'}));
+  const w=h('input',{type:'number',min:1,max:LIM,value:P.w,id:'gw',inputMode:'numeric'}),hh=h('input',{type:'number',min:1,max:LIM,value:P.h,id:'gh',inputMode:'numeric'});
+  const link=(from,to,ratio)=>{if(!lock||!(+from.value>0))return;let v=Math.round(from.value*ratio);if(v>LIM){from.value=Math.max(1,Math.round(LIM/ratio));v=LIM}to.value=Math.max(1,v)};
+  w.oninput=()=>link(w,hh,P.h/P.w);hh.oninput=()=>link(hh,w,P.w/P.h);
+  const keep=h('input',{type:'checkbox',id:'lock',checked:lock,onchange:e=>{lock=e.target.checked;link(w,hh,P.h/P.w)}});keep.style.cssText='width:24px;height:24px';
+  a.append(h('h2',{textContent:'大きさ（目 × 段、最大1000）'}),h('div',{className:'row'},w,'×',hh,btn('変更',()=>resizeGrid(+w.value,+hh.value))),h('label',{className:'row'},keep,'縦横比を保つ（絵も一緒に拡大・縮小）'));
   a.append(h('h2',{textContent:'写真から図案を作る'}),btn('写真を選ぶ',()=>$('img').click(),'main'));
-  const count=Array(P.pal.length).fill(0);P.cells.forEach(v=>count[v]++);
+  const{count}=getStats();
   const list=h('div',{id:'runs'});count.forEach((n,i)=>{if(!i||!n)return;const sw=h('span');sw.style.background=P.pal[i];list.append(h('div',{className:'run'},sw,`${n} 目`))});
   a.append(h('h2',{textContent:'使っている色と目数'}),list)}
 function trackSide(a){
   const kind=h('select',{onchange:e=>{P.kind=e.target.value;tundo=[];tool='pen';touch();render();follow()}});
   [['flat','かぎ針・往復編み'],['round','かぎ針・毎段右から（輪編み）'],['cross','クロスステッチ']].forEach(([v,l])=>kind.append(h('option',{value:v,textContent:l,selected:P.kind===v})));
   a.append(kind);
-  let done,total;if(P.kind==='cross'){total=P.cells.filter(v=>v).length;done=P.cells.filter((v,i)=>v&&P.done[i]).length}else{total=P.w*P.h;done=P.pos}
+  let done,total;if(P.kind==='cross'){({total,done}=getStats())}else{total=P.w*P.h;done=P.pos}
   const pct=total?Math.floor(done/total*100):0,bar=h('div',{id:'bar'},h('i'));bar.firstChild.style.width=pct+'%';
   a.append(h('div',{},h('h2',{textContent:`進み具合 ${done} / ${total} 目`}),h('div',{className:'big',textContent:pct+'%'}),bar));
-  const undoB=btn('ひとつ戻す',()=>{const s=tundo.pop();if(!s)return;P.pos=s.pos;P.done=s.done;touch();draw();side();follow()});
+  const undoB=btn('ひとつ戻す',()=>{const s=tundo.pop();if(!s)return;if(s.map){restore(s);P.drev=uid();stats=null}else P.pos=s.pos;touch();draw();side();follow()});
   if(P.kind==='cross')a.append(h('p',{textContent:'刺したマスをタップ、またはなぞってチェックします。もう一度で解除。'}),undoB);
   else if(P.pos>=total)a.append(h('div',{className:'big',textContent:'完成！'}),undoB);
   else{const r=Math.floor(P.pos/P.w),i=P.pos%P.w,rs=runs(),now=rs.find(q=>i<q.from+q.n);
     a.append(h('div',{},h('h2',{textContent:`いまの段（全${P.h}段）${ltr(r)?'　左 → 右':'　右 → 左'}`}),h('div',{className:'big',textContent:`${r+1}段目 ${i+1}目`})));
     const nb=btn(`この色を完了（あと${now.from+now.n-i}目）`,()=>setPos(r*P.w+now.from+now.n),'main');nb.id='next';
     a.append(nb,h('div',{className:'row'},btn('−1目',()=>setPos(P.pos-1),'grow'),btn('＋1目',()=>setPos(P.pos+1),'grow'),btn('段を完了',()=>setPos((r+1)*P.w),'grow')),undoB);
-    const list=h('div',{id:'runs'});rs.forEach(q=>{const sw=h('span');sw.style.background=P.pal[q.c];list.append(h('div',{className:'run'+(q===now?' now':q.from+q.n<=i?' done':'')},sw,q.c?`${q.n} 目`:`地色 ${q.n} 目`))});
-    a.append(h('h2',{textContent:'この段の色の順番'}),list)}
+    const list=h('div',{id:'runs'});const k=rs.indexOf(now);rs.slice(Math.max(0,k-3),k+30).forEach(q=>{const sw=h('span');sw.style.background=P.pal[q.c];list.append(h('div',{className:'run'+(q===now?' now':q.from+q.n<=i?' done':'')},sw,q.c?`${q.n} 目`:`地色 ${q.n} 目`))});
+    a.append(h('h2',{textContent:`この段の色の順番（全${rs.length}区切り）`}),list)}
   a.append(h('div',{className:'row'},h('span',{id:'clock',className:'grow',textContent:clock()}),btn(timer?'タイマー停止':'タイマー開始',toggleTimer,timer?'on':'')))}
-function resizeGrid(w,hh){w=Math.round(w);hh=Math.round(hh);if(!(w>=1&&w<=200&&hh>=1&&hh<=200))return ask('1〜200の数で指定してください。');if(w===P.w&&hh===P.h)return;
-  const go=()=>{const c=Array(w*hh).fill(0);for(let y=0;y<Math.min(hh,P.h);y++)for(let x=0;x<Math.min(w,P.w);x++)c[(hh-1-y)*w+x]=P.cells[(P.h-1-y)*P.w+x];P.w=w;P.h=hh;P.cells=c;P.done=Array(w*hh).fill(0);P.pos=0;undo=[];redo=[];tundo=[];touch();render();fit()};
-  (P.pos||P.done.some(v=>v)||P.cells.some(v=>v))?ask('大きさを変えると進み具合はリセットされ、はみ出た部分は消えます。変更しますか？',go):go()}
+function resizeGrid(w,hh){w=Math.round(w);hh=Math.round(hh);if(!(w>=1&&w<=LIM&&hh>=1&&hh<=LIM))return ask('1〜1000の数で指定してください。');if(w===P.w&&hh===P.h)return;
+  const p=P,scale=lock;
+  const apply=c=>{p.w=w;p.h=hh;p.cells=c;p.done=null;if(!scale)p.src=null;p.pos=0;p.rev=uid();stats=null;undo=[];redo=[];tundo=[];touch();render();fit()};
+  const crop=()=>{const c=new Uint8Array(w*hh),n=Math.min(w,p.w);for(let y=0;y<Math.min(hh,p.h);y++){const from=(p.h-1-y)*p.w;c.set(p.cells.subarray(from,from+n),(hh-1-y)*w)}apply(c)};
+  const stretch=()=>{const c=new Uint8Array(w*hh);for(let y=0;y<hh;y++){const from=Math.floor((y+.5)*p.h/hh)*p.w;for(let x=0;x<w;x++)c[y*w+x]=p.cells[from+Math.floor((x+.5)*p.w/w)]}apply(c)};
+  const redraw_=()=>{const im=new Image();im.onerror=stretch;im.onload=async()=>{open_(h('p',{id:'prog',textContent:'変換中…'}));try{const cen=p.pal.slice(1).map(c=>[1,3,5].map(j=>parseInt(c.slice(j,j+2),16)));const{cells}=await convert(im,w,hh,0,cen);if(P!==p)return;close();apply(cells)}catch(e){ask('変換できませんでした。')}};im.src=p.src};
+  const go=!scale?crop:p.src?redraw_:stretch;
+  const msg=!scale?'進み具合はリセットされ、はみ出た部分は消えます。':p.src?'元の写真から今の色で作り直します。手で描き直した部分と進み具合は消えます。':'絵を拡大・縮小します。進み具合はリセットされます。';
+  ask(msg+'この操作は元に戻せません。変更しますか？',go)}
+
+/* ---------- 色の数 ---------- */
+const hex=c=>'#'+c.map(v=>Math.round(v).toString(16).padStart(2,'0')).join('');
+function photo(im,w,hh){const c=h('canvas',{width:w,height:hh}),g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,w,hh);g.drawImage(im,0,0,w,hh);return c.toDataURL('image/jpeg',.92)}
+function applyColors(p,pal,cells){pushUndo({on:'cells',full:p.cells.slice(),pal:p.pal.slice()});redo=[];p.pal=pal;p.cells.set(cells);color=1;stats=null;p.rev=uid();touch();rail();draw();side()}
+function merge(k){const{count}=getStats(),g=[];count.forEach((n,i)=>{if(i&&n)g.push({c:[1,3,5].map(j=>parseInt(P.pal[i].slice(j,j+2),16)),n,ids:[i]})});
+  while(g.length>k){let bi=0,bj=1,bd=Infinity;for(let i=0;i<g.length;i++)for(let j=i+1;j<g.length;j++){const d=dist(g[i].c,g[j].c)*g[i].n*g[j].n/(g[i].n+g[j].n);if(d<bd){bd=d;bi=i;bj=j}}
+    const x=g[bi],y=g[bj];x.c=x.c.map((v,t)=>(v*x.n+y.c[t]*y.n)/(x.n+y.n));x.n+=y.n;x.ids.push(...y.ids);g.splice(bj,1)}
+  const map=new Uint8Array(MAXC);g.forEach((q,t)=>q.ids.forEach(i=>map[i]=t+1));applyColors(P,[P.pal[0],...g.map(q=>hex(q.c))],P.cells.map(v=>map[v]))}
+function recolor(k){if(!(k>=2&&k<=64))return ask('2〜64の数で指定してください。');const p=P,used=getStats().count.filter((n,i)=>i&&n).length;
+  if(!p.src){if(k>=used)return ask(`写真がない図案は、色を減らすことだけできます（いま${used}色）。色を増やすには「色を追加」を使ってください。`);return ask(`似た色をまとめて${k}色にします。`,()=>merge(k))}
+  ask(`元の写真から${k}色で作り直します。手で描き直した部分は消えます（「元に戻す」で戻せます）。`,()=>{const im=new Image();im.onerror=()=>ask('写真を読み込めません。');
+    im.onload=async()=>{open_(h('p',{id:'prog',textContent:'変換中…'}));try{const{cen,cells}=await convert(im,p.w,p.h,k);if(P!==p)return;close();applyColors(p,[p.pal[0],...cen.map(hex)],cells)}catch(e){ask('変換できませんでした。')}};im.src=p.src})}
 
 /* ---------- dialogs ---------- */
 function open_(...nodes){$('dlg').replaceChildren(...nodes);$('veil').style.display='flex'}
 const close=()=>$('veil').style.display='none';
 $('veil').onclick=e=>{if(e.target===$('veil'))close()};
 function ask(msg,yes){open_(h('p',{textContent:msg}),h('div',{className:'row'},btn(yes?'やめる':'閉じる',close,'grow'),yes?btn('OK',()=>{close();yes()},'main grow'):null))}
-function choose(p){stopTimer();P=p;undo=[];redo=[];tundo=[];color=1;saveLocal();close();render();fit()}
+function choose(p){stopTimer();P=p;stats=null;undo=[];redo=[];tundo=[];color=1;saveLocal();setStatus(where());close();render();fit()}
 function listDlg(){const rows=Object.values(projects).sort((a,b)=>b.updatedAt-a.updatedAt).map(p=>h('div',{className:'row'},btn(`${p.name}（${p.w}×${p.h}）`,()=>choose(p),'grow'+(p===P?' on':'')),
-    btn('削除',()=>ask(`「${p.name}」を削除しますか？元に戻せません。`,async()=>{delete projects[p.id];dirty.delete(p.id);if(P===p){const n=Object.values(projects)[0]||sample();projects[n.id]=n;choose(n)}saveLocal();if(col&&p.synced){try{await col.doc(p.id).delete()}catch(e){setStatus('⚠ 削除を同期できません')}}listDlg()}))));
+    btn('削除',()=>ask(`「${p.name}」を削除しますか？元に戻せません。`,async()=>{delete projects[p.id];removeLocal(p.id);dirty.delete(p.id);if(P===p){const n=Object.values(projects)[0]||sample();projects[n.id]=n;choose(n)}saveLocal();if(col&&p.synced){try{await col.doc(p.id).delete()}catch(e){setStatus('⚠ 削除を同期できません')}}listDlg()}))));
   open_(h('h2',{textContent:'作品一覧'}),...rows,btn('＋ 新しい作品',()=>{const p=newProject('新しい作品',40,40);projects[p.id]=p;choose(p);mode='edit';touch();render()},'main'),
     h('div',{className:'row'},btn('バックアップを保存',backup,'grow'),btn('バックアップを読み込む',()=>$('json').click(),'grow')),btn('閉じる',close))}
 async function backup(){const data=JSON.stringify({app:'masume',list:Object.values(projects).map(pack)});if(!window.claude){const a=h('a',{href:URL.createObjectURL(new Blob([data],{type:'application/json'})),download:'masume-backup.json'});document.body.append(a);a.click();a.remove();return}try{const d=window.claude&&await claude.use('downloads');if(!d)return ask('この画面ではファイルを保存できません。');await d.save({filename:'masume-backup.json',data})}catch(e){ask('保存しませんでした。')}}
 $('json').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;try{const list=JSON.parse(await f.text()).list.map(unpack).filter(Boolean);if(!list.length)throw 0;let last;list.forEach(p=>{p.id=uid();p.synced=false;delete p.sample;projects[p.id]=p;choose(p);touch();last=p});flush();ask(`${list.length}件を読み込みました。`)}catch(x){ask('読み込めないファイルです。')}};
 
 /* ---------- photo -> chart ---------- */
-function quantize(px,k){const start=[px[0]];while(start.length<k){let best=null,bd=0;for(const p of px){const d=Math.min(...start.map(c=>dist(p,c)));if(d>bd){bd=d;best=p}}if(!best)break;start.push(best)}
-  let cen=start.map(c=>c.slice()),lab=[];for(let it=0;it<10;it++){lab=px.map(p=>{let m=0,md=1e9;cen.forEach((c,i)=>{const d=dist(p,c);if(d<md){md=d;m=i}});return m});const sum=cen.map(()=>[0,0,0,0]);px.forEach((p,i)=>{const s=sum[lab[i]];s[0]+=p[0];s[1]+=p[1];s[2]+=p[2];s[3]++});cen=sum.map((s,i)=>s[3]?[s[0]/s[3],s[1]/s[3],s[2]/s[3]]:cen[i])}return{cen,lab}}
+function palette(px,k){const cen=[px[0].slice()],near=px.map(p=>dist(p,px[0]));while(cen.length<k){let b=0;for(let i=1;i<near.length;i++)if(near[i]>near[b])b=i;if(!near[b])break;const c=px[b].slice();cen.push(c);px.forEach((p,i)=>{const d=dist(p,c);if(d<near[i])near[i]=d})}
+  for(let it=0;it<10;it++){const sum=cen.map(()=>[0,0,0,0]);for(const p of px){const s=sum[closest(cen,p)];s[0]+=p[0];s[1]+=p[1];s[2]+=p[2];s[3]++}sum.forEach((s,i)=>{if(s[3])cen[i]=[s[0]/s[3],s[1]/s[3],s[2]/s[3]]})}return cen}
+function closest(cen,p){let m=0,md=1e12;for(let i=0;i<cen.length;i++){const d=dist(p,cen[i]);if(d<md){md=d;m=i}}return m}
+/* 大きな写真は帯に分けて読む（端末のキャンバス上限を避ける） */
+async function convert(im,W_,H_,n,fixed){const BAND=256,c=h('canvas',{width:W_,height:Math.min(BAND,H_)}),g=c.getContext('2d',{willReadFrequently:true}),ih=im.naturalHeight,iw=im.naturalWidth;
+  const band=y=>{const bh=Math.min(BAND,H_-y);g.fillStyle='#fff';g.fillRect(0,0,W_,c.height);g.drawImage(im,0,y*ih/H_,iw,bh*ih/H_,0,0,W_,bh);return g.getImageData(0,0,W_,bh).data};
+  const small=h('canvas',{width:Math.min(W_,160),height:Math.min(H_,160)}),sg=small.getContext('2d');sg.fillStyle='#fff';sg.fillRect(0,0,small.width,small.height);sg.drawImage(im,0,0,small.width,small.height);
+  const sd=sg.getImageData(0,0,small.width,small.height).data,sample=[];for(let i=0;i<sd.length;i+=4)sample.push([sd[i],sd[i+1],sd[i+2]]);
+  const cen=fixed||palette(sample,n),lut=new Uint8Array(1<<18),cells=new Uint8Array(W_*H_);
+  for(let y=0;y<H_;y+=BAND){const d=band(y);for(let i=0,k=y*W_;i<d.length;i+=4,k++){const key=(d[i]>>2)<<12|(d[i+1]>>2)<<6|d[i+2]>>2;cells[k]=lut[key]||(lut[key]=closest(cen,[d[i],d[i+1],d[i+2]])+1)}
+    $('prog')&&($('prog').textContent=`変換中… ${Math.min(100,Math.round((y+BAND)/H_*100))}%`);await new Promise(r=>setTimeout(r))}
+  return{cen,cells}}
 const dist=(a,b)=>2*(a[0]-b[0])**2+4*(a[1]-b[1])**2+3*(a[2]-b[2])**2;
 $('img').onchange=e=>{const f=e.target.files[0];e.target.value='';if(!f)return;const im=new Image(),url=URL.createObjectURL(f);
   im.onerror=()=>ask('この画像は読み込めません。');
-  im.onload=()=>{const w=h('input',{type:'number',min:10,max:200,value:60,inputMode:'numeric'}),k=h('input',{type:'number',min:2,max:24,value:8,inputMode:'numeric'}),ratio=h('input',{type:'number',min:.5,max:2,step:.05,value:1});
-    open_(h('h2',{textContent:'写真から新しい図案を作る'}),h('div',{className:'row'},'横の目数',w),h('div',{className:'row'},'色の数',k),h('div',{className:'row'},'1目の縦÷横（正方形なら1）',ratio),h('div',{className:'row'},btn('やめる',close,'grow'),btn('作る',()=>{
-      const W_=Math.min(200,Math.max(10,w.value|0)),n=Math.min(24,Math.max(2,k.value|0)),H_=Math.min(200,Math.max(1,Math.round(W_*im.height/im.width/(+ratio.value||1))));
-      const c=h('canvas',{width:W_,height:H_}),g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,W_,H_);g.drawImage(im,0,0,W_,H_);URL.revokeObjectURL(url);
-      const d=g.getImageData(0,0,W_,H_).data,px=[];for(let i=0;i<d.length;i+=4)px.push([d[i],d[i+1],d[i+2]]);
-      const{cen,lab}=quantize(px,n),p=newProject((f.name.replace(/\.[^.]*$/,'')||'写真の図案').slice(0,40),W_,H_);
-      p.pal=['#ffffff',...cen.map(c=>'#'+c.map(v=>Math.round(v).toString(16).padStart(2,'0')).join(''))];p.cells=lab.map(v=>v+1);projects[p.id]=p;choose(p);touch()},'main grow')))};
+  im.onload=()=>{const iw=im.naturalWidth,ih=im.naturalHeight,maxW=Math.min(iw,LIM,Math.max(1,Math.floor(LIM*iw/ih)));
+    const w=h('input',{type:'number',id:'pw',min:10,max:maxW,value:Math.min(60,maxW),inputMode:'numeric'}),k=h('input',{type:'number',id:'pk',min:2,max:64,value:Math.min(64,8),inputMode:'numeric'}),ratio=h('input',{type:'number',min:.5,max:2,step:.05,value:1}),info=h('p');
+    const height=()=>Math.min(LIM,Math.max(1,Math.round((+w.value||1)*ih/iw/(+ratio.value||1))));
+    const show=()=>{const a=+w.value||0,b=height();info.textContent=`できる図案：${a}×${b}（${(a*b).toLocaleString()}目）`+(a*b>SYNC?'　※大きいため端末間の同期はされず、この端末だけに保存します':'')};
+    w.oninput=ratio.oninput=show;
+    const full=btn(maxW===iw?`元の画素数（${iw}×${ih}）`:`最大（横${maxW}）`,()=>{w.value=maxW;ratio.value=1;show()});
+    const make=btn('作る',async()=>{const W_=Math.min(maxW,Math.max(1,w.value|0||60)),n=Math.min(64,Math.max(2,k.value|0)),H_=height();
+      open_(h('p',{id:'prog',textContent:'変換中…'}));await new Promise(r=>setTimeout(r,50));
+      try{const{cen,cells}=await convert(im,W_,H_,n),p=newProject((f.name.replace(/\.[^.]*$/,'')||'写真の図案').slice(0,40),W_,H_);
+        p.pal=['#ffffff',...cen.map(c=>'#'+c.map(v=>Math.round(v).toString(16).padStart(2,'0')).join(''))];p.cells=cells;const f_=Math.min(1,LIM/Math.max(iw,ih));p.src=photo(im,Math.max(1,Math.round(iw*f_)),Math.max(1,Math.round(ih*f_)));projects[p.id]=p;choose(p);touch()}
+      catch(x){ask('メモリが足りず変換できませんでした。横の目数を小さくしてください。')}URL.revokeObjectURL(url)},'main grow');
+    open_(h('h2',{textContent:'写真から新しい図案を作る'}),h('div',{className:'row'},'横の目数',w,full),h('div',{className:'row'},'色の数（最大64）',k),h('div',{className:'row'},'1目の縦÷横（正方形なら1）',ratio),info,h('div',{className:'row'},btn('やめる',close,'grow'),make));show()};
   im.src=url};
 
 /* ---------- boot ---------- */
-(()=>{let s=null;try{s=JSON.parse(localStorage.getItem(KEY))}catch(e){}
-  if(s&&s.list){s.list.map(unpack).filter(Boolean).forEach(p=>projects[p.id]=p);mode=s.mode==='track'?'track':'edit';fingerPan=!!s.fingerPan;P=projects[s.cur]||Object.values(projects)[0]||null}
+(async()=>{let s={};try{s=await loadLocal()}catch(e){}
+  mode=s.mode==='track'?'track':'edit';fingerPan=!!s.fingerPan;P=projects[s.cur]||Object.values(projects)[0]||null;
   if(!P){P=sample();projects[P.id]=P}
   $('open').onclick=listDlg;$('name').onchange=e=>{P.name=e.target.value.trim()||'無題';touch()};
   $('tEdit').onclick=()=>{mode='edit';tool='pen';saveLocal();render()};$('tTrack').onclick=()=>{mode='track';tool='pen';saveLocal();render();follow()};
   render();new ResizeObserver(resize).observe($('stage'));requestAnimationFrame(()=>{resize();fit()});
-  addEventListener('visibilitychange',()=>{if(document.hidden){stopTimer();flush()}else side()});
+  addEventListener('visibilitychange',()=>{if(document.hidden){stopTimer();if(localT)writeLocal();flush()}else side()});
   setStatus('この端末に保存');connect()})();
 </script>
 </body>
